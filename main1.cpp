@@ -1,371 +1,496 @@
-// schedule_engine — C++ Data Engine для Telegram-бота расписания БГУИР.
-//
-// HTTP-запросы выполняются через WinHTTP (часть Windows SDK), а не через
-// curl/cpr — это сделано, чтобы не бороться со сборкой curl из исходников
-// под MinGW. Из-за этого модуль Windows-only. Если команде понадобится
-// Linux/macOS — нужно будет вернуться к curl/cpr (или libcurl через
-// системный пакетный менеджер) и переписать только функцию HttpGet.
-//
-// Контракт с Python-слоем (integration/ipc_bridge.py):
-//   Запуск:  schedule_engine.exe <номер_группы>
-//
-//   Вывод в stdout — ровно один из трёх вариантов:
-//     1) Одна или несколько строк занятий, формат (поля разделены "|"):
-//        startTime|endTime|subjectFullName|lessonType|auditories|teachers|subgroup|note
-//        - auditories и teachers, если их несколько — через запятую внутри поля
-//        - subgroup: "0" если лекция/занятие общее на всю группу, иначе 1 или 2
-//        - note может быть пустым
-//     2) Строка "NO_LESSONS" — если на сегодня пар по расписанию нет.
-//     3) Ничего в stdout, если произошла ошибка — тогда см. п.3 ниже.
-//
-//   При ошибке (сеть недоступна, группа не найдена, не распарсился JSON):
-//     - в stdout ничего не печатается,
-//     - в stderr печатается "ERROR: <описание>",
-//     - процесс завершается с кодом возврата 1.
-//   Python-слой должен проверять return code перед чтением stdout.
-//
-// Допущения по схеме JSON (не проверены боевым запросом, см. NOTES.md):
-//   - структура ответа https://iis.bsuir.by/api/v1/schedule?studentGroup=XXXXXX
-//   - отдельный эндпоинт /api/v1/schedule/current-week, возвращающий
-//     текущую учебную неделю (1-4) простым текстом.
-//   Если эндпоинт недели недоступен/изменился — код сам считает неделю
-//   от даты начала семестра (1 сентября текущего года), это fallback.
+// C++ Data Engine для расписания БГУИР.
+// Вызов: schedule_engine <номер_группы> <YYYY-MM-DD>
+// Stdout: одна строка из семи полей через табуляцию на занятие.
+// Коды выхода: 0 — успех, 2 — группа не найдена, 1 — ошибка.
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <winhttp.h>
-#pragma comment(lib, "winhttp.lib")
+#else
+#include <curl/curl.h>
 #endif
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
-#include <cstdlib>
 #include <ctime>
 #include <iostream>
-#include <sstream>
+#include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using json = nlohmann::json;
 
 namespace {
 
-// Порядок дней как в API (с заглавной буквы, как отдаёт БГУИР).
-const std::array<std::string, 7> kRussianDays = {
-    "Воскресенье", "Понедельник", "Вторник", "Среда",
-    "Четверг",     "Пятница",     "Суббота"
+constexpr std::array<const char*, 7> kRussianDays = {
+    u8"Понедельник", u8"Вторник", u8"Среда", u8"Четверг",
+    u8"Пятница", u8"Суббота", u8"Воскресенье"
 };
 
 struct HttpResponse {
-    bool ok = false;
-    int status = 0;
+    long status;
     std::string body;
 };
 
-// Переводит обычную ASCII-строку (номер группы, путь запроса) в wide string.
-// Пригодно только для ASCII-содержимого (цифры/латиница), чего достаточно
-// для номеров групп и путей API.
-std::wstring ToWide(const std::string& s) {
-    return std::wstring(s.begin(), s.end());
-}
-
-// Выполняет HTTPS GET к host+path через WinHTTP. Тело ответа возвращается
-// как сырые байты в std::string (UTF-8, как его прислал сервер) — поэтому
-// дальнейший json::parse получает корректный UTF-8 без доп. преобразований.
-HttpResponse HttpGet(const std::wstring& host, const std::wstring& path, int timeoutMs) {
-    HttpResponse result;
 #ifdef _WIN32
-    HINTERNET hSession = WinHttpOpen(L"schedule_engine/1.0",
-                                      WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                      WINHTTP_NO_PROXY_NAME,
-                                      WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) {
-        std::cerr << "ERROR: WinHttpOpen failed, GetLastError=" << GetLastError() << std::endl;
-        return result;
-    }
 
-    WinHttpSetTimeouts(hSession, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+using InternetHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
 
-    HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(),
-                                         INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!hConnect) {
-        std::cerr << "ERROR: WinHttpConnect failed, GetLastError=" << GetLastError() << std::endl;
-        WinHttpCloseHandle(hSession);
-        return result;
-    }
-
-    HINTERNET hRequest = WinHttpOpenRequest(
-        hConnect, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    if (!hRequest) {
-        std::cerr << "ERROR: WinHttpOpenRequest failed, GetLastError=" << GetLastError() << std::endl;
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        return result;
-    }
-
-    BOOL sent = WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
-    if (!sent) {
-        std::cerr << "ERROR: WinHttpSendRequest failed, GetLastError=" << GetLastError() << std::endl;
-    }
-    BOOL received = sent && WinHttpReceiveResponse(hRequest, nullptr);
-    if (sent && !received) {
-        std::cerr << "ERROR: WinHttpReceiveResponse failed, GetLastError=" << GetLastError() << std::endl;
-    }
-
-    if (received) {
-        DWORD statusCode = 0;
-        DWORD statusSize = sizeof(statusCode);
-        WinHttpQueryHeaders(
-            hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize,
-            WINHTTP_NO_HEADER_INDEX);
-        result.status = static_cast<int>(statusCode);
-
-        std::string body;
-        DWORD dwSize = 0;
-        do {
-            dwSize = 0;
-            if (!WinHttpQueryDataAvailable(hRequest, &dwSize)) break;
-            if (dwSize == 0) break;
-            std::vector<char> buffer(dwSize);
-            DWORD dwDownloaded = 0;
-            if (!WinHttpReadData(hRequest, buffer.data(), dwSize, &dwDownloaded)) break;
-            body.append(buffer.data(), dwDownloaded);
-        } while (dwSize > 0);
-
-        result.body = body;
-        result.ok = true;
-    }
-
-    WinHttpCloseHandle(hRequest);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
-#else
-    (void)host;
-    (void)path;
-    (void)timeoutMs;
-#endif
-    return result;
+std::runtime_error WinHttpError(const char* operation) {
+    const DWORD code = GetLastError();
+    return std::runtime_error(std::string(operation) + " failed (WinHTTP " +
+                              std::to_string(code) + ")");
 }
 
-struct TodayInfo {
-    std::string dayName;
+HttpResponse HttpGet(const std::string& path, int timeoutMs) {
+    const InternetHandle session(
+        WinHttpOpen(L"schedule_engine/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0),
+        WinHttpCloseHandle);
+    if (!session) throw WinHttpError("WinHttpOpen");
+    if (!WinHttpSetTimeouts(session.get(), timeoutMs, timeoutMs, timeoutMs, timeoutMs)) {
+        throw WinHttpError("WinHttpSetTimeouts");
+    }
+
+    const InternetHandle connection(
+        WinHttpConnect(session.get(), L"iis.bsuir.by", INTERNET_DEFAULT_HTTPS_PORT, 0),
+        WinHttpCloseHandle);
+    if (!connection) throw WinHttpError("WinHttpConnect");
+
+    const std::wstring widePath(path.begin(), path.end());
+    const InternetHandle request(
+        WinHttpOpenRequest(connection.get(), L"GET", widePath.c_str(), nullptr,
+                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                           WINHTTP_FLAG_SECURE),
+        WinHttpCloseHandle);
+    if (!request) throw WinHttpError("WinHttpOpenRequest");
+
+    constexpr wchar_t acceptHeader[] = L"Accept: application/json, text/plain;q=0.9\r\n";
+    constexpr DWORD acceptLength = sizeof(acceptHeader) / sizeof(wchar_t) - 1;
+    if (!WinHttpSendRequest(request.get(), acceptHeader, acceptLength,
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+        throw WinHttpError("WinHttpSendRequest");
+    }
+    if (!WinHttpReceiveResponse(request.get(), nullptr)) {
+        throw WinHttpError("WinHttpReceiveResponse");
+    }
+
+    DWORD status = 0;
+    DWORD statusSize = sizeof(status);
+    if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
+                             WINHTTP_NO_HEADER_INDEX)) {
+        throw WinHttpError("WinHttpQueryHeaders");
+    }
+
+    HttpResponse response{static_cast<long>(status), {}};
+    char buffer[8192];
+    for (;;) {
+        DWORD received = 0;
+        if (!WinHttpReadData(request.get(), buffer, sizeof(buffer), &received)) {
+            throw WinHttpError("WinHttpReadData");
+        }
+        if (received == 0) return response;
+        response.body.append(buffer, received);
+    }
+}
+
+#else
+
+struct CurlRuntime {
+    CurlRuntime() {
+        if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+            throw std::runtime_error("curl_global_init failed");
+        }
+    }
+
+    ~CurlRuntime() { curl_global_cleanup(); }
+};
+
+std::size_t WriteBody(char* data, std::size_t size, std::size_t count,
+                      void* target) noexcept {
+    const std::size_t length = size * count;
+    try {
+        static_cast<std::string*>(target)->append(data, length);
+        return length;
+    } catch (...) {
+        return 0;
+    }
+}
+
+HttpResponse HttpGet(const std::string& path, int timeoutMs) {
+    static const CurlRuntime runtime;
+    const std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(
+        curl_slist_append(nullptr, "Accept: application/json, text/plain;q=0.9"),
+        curl_slist_free_all);
+    if (!headers) throw std::runtime_error("curl_slist_append failed");
+    const std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> request(
+        curl_easy_init(), curl_easy_cleanup);
+    if (!request) throw std::runtime_error("curl_easy_init failed");
+
+    const auto setOption = [&](CURLoption option, auto value) {
+        const CURLcode result = curl_easy_setopt(request.get(), option, value);
+        if (result != CURLE_OK) throw std::runtime_error(curl_easy_strerror(result));
+    };
+
+    const std::string url = "https://iis.bsuir.by" + path;
+    HttpResponse response{};
+    setOption(CURLOPT_URL, url.c_str());
+    setOption(CURLOPT_HTTPHEADER, headers.get());
+    setOption(CURLOPT_USERAGENT, "schedule_engine/1.0");
+    setOption(CURLOPT_NOSIGNAL, 1L);
+    setOption(CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(timeoutMs));
+    setOption(CURLOPT_TIMEOUT_MS, static_cast<long>(timeoutMs));
+    const curl_write_callback writer = WriteBody;
+    setOption(CURLOPT_WRITEFUNCTION, writer);
+    setOption(CURLOPT_WRITEDATA, static_cast<void*>(&response.body));
+
+    const CURLcode result = curl_easy_perform(request.get());
+    if (result != CURLE_OK) throw std::runtime_error(curl_easy_strerror(result));
+    if (curl_easy_getinfo(request.get(), CURLINFO_RESPONSE_CODE, &response.status) != CURLE_OK) {
+        throw std::runtime_error("curl_easy_getinfo failed");
+    }
+    return response;
+}
+
+#endif
+
+struct Date {
     int year;
     int month;
     int day;
 };
 
-TodayInfo GetToday() {
-    std::time_t t = std::time(nullptr);
-    std::tm local_tm{};
-#if defined(_WIN32)
-    localtime_s(&local_tm, &t);
-#else
-    localtime_r(&t, &local_tm);
-#endif
-    TodayInfo info;
-    info.dayName = kRussianDays[local_tm.tm_wday];
-    info.year = local_tm.tm_year + 1900;
-    info.month = local_tm.tm_mon + 1;
-    info.day = local_tm.tm_mday;
-    return info;
+bool IsDigit(char c) {
+    return c >= '0' && c <= '9';
 }
 
-// Fallback-вычисление номера учебной недели (1-4), если API-эндпоинт
-// текущей недели недоступен. Отсчёт — от 1 сентября текущего учебного года.
-int ComputeFallbackWeek() {
-    std::time_t now = std::time(nullptr);
-    std::tm local_tm{};
-#if defined(_WIN32)
-    localtime_s(&local_tm, &now);
-#else
-    localtime_r(&now, &local_tm);
-#endif
-
-    int currentYear = local_tm.tm_year + 1900;
-    int startYear = (local_tm.tm_mon + 1 >= 9) ? currentYear : currentYear - 1;
-
-    std::tm startTm{};
-    startTm.tm_year = startYear - 1900;
-    startTm.tm_mon = 8;  // сентябрь (0-indexed)
-    startTm.tm_mday = 1;
-    startTm.tm_hour = 0;
-    startTm.tm_min = 0;
-    startTm.tm_sec = 0;
-    startTm.tm_isdst = -1;
-    std::time_t startTime = std::mktime(&startTm);
-
-    double diffSeconds = std::difftime(now, startTime);
-    if (diffSeconds < 0) diffSeconds = 0;
-    long daysSinceStart = static_cast<long>(diffSeconds / 86400);
-    long weekIndex = (daysSinceStart / 7) % 4;
-    return static_cast<int>(weekIndex) + 1;
-}
-
-// Пытается получить текущую неделю напрямую у API БГУИР.
-// Возвращает -1, если не удалось (тогда вызывающий код должен
-// использовать ComputeFallbackWeek()).
-int FetchCurrentWeekFromApi() {
-    HttpResponse r = HttpGet(L"iis.bsuir.by", L"/api/v1/schedule/current-week", 5000);
-    if (!r.ok || r.status != 200 || r.body.empty()) return -1;
-
-    std::string text = r.body;
-    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) {
-        text.pop_back();
+int ParseDigits(std::string_view text) {
+    int number = 0;
+    for (const char digit : text) {
+        if (!IsDigit(digit)) return -1;
+        number = number * 10 + digit - '0';
     }
+    return number;
+}
+
+bool IsLeapYear(int year) {
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+}
+
+std::optional<Date> MakeDate(std::string_view year, std::string_view month,
+                             std::string_view day) {
+    constexpr std::array<int, 12> daysInMonth = {31, 28, 31, 30, 31, 30,
+                                                  31, 31, 30, 31, 30, 31};
+    const Date date{ParseDigits(year), ParseDigits(month), ParseDigits(day)};
+    if (date.year < 1 || date.month < 1 || date.month > 12 || date.day < 1) {
+        return std::nullopt;
+    }
+    const int leapDay = date.month == 2 && IsLeapYear(date.year);
+    if (date.day > daysInMonth[date.month - 1] + leapDay) return std::nullopt;
+    return date;
+}
+
+std::optional<Date> ParseIsoDate(std::string_view text) {
+    if (text.size() != 10 || text[4] != '-' || text[7] != '-') return std::nullopt;
+    return MakeDate(text.substr(0, 4), text.substr(5, 2), text.substr(8, 2));
+}
+
+Date TodayInMinsk() {
+    const auto minsk = std::chrono::system_clock::now() + std::chrono::hours(3);
+    const auto time = std::chrono::system_clock::to_time_t(minsk);
+    const std::tm* calendar = std::gmtime(&time);
+    if (!calendar) throw std::runtime_error("could not determine today's date");
+    return {calendar->tm_year + 1900, calendar->tm_mon + 1, calendar->tm_mday};
+}
+
+// Нумерация календарных дней исключает смещение дат из-за часового пояса ОС.
+int DayNumber(Date date) {
+    constexpr std::array<int, 12> daysBeforeMonth = {0, 31, 59, 90, 120, 151,
+                                                    181, 212, 243, 273, 304, 334};
+    const int year = date.year;
+    const int leapDays = (year + 3) / 4 - (year + 99) / 100 + (year + 399) / 400;
+    const int leapDay = date.month > 2 && IsLeapYear(year);
+    return 365 * year + leapDays + daysBeforeMonth[date.month - 1] + leapDay + date.day - 1;
+}
+
+int Weekday(int dayNumber) {
+    // День 0 — суббота, а kRussianDays начинается с понедельника.
+    return (dayNumber + 5) % 7;
+}
+
+int Monday(int dayNumber) {
+    return dayNumber - Weekday(dayNumber);
+}
+
+int AcademicYear(Date date) {
+    return date.year - (date.month < 9);
+}
+
+int StudyWeek(Date date, Date today, int currentWeek) {
+    const bool useApiWeek = currentWeek >= 1 && currentWeek <= 4 &&
+                            AcademicYear(date) == AcademicYear(today);
+    const int referenceDay = useApiWeek ? DayNumber(today)
+                                       : DayNumber({AcademicYear(date), 9, 1});
+    const int referenceWeek = useApiWeek ? currentWeek : 1;
+    const int weeksBetween = (Monday(DayNumber(date)) - Monday(referenceDay)) / 7;
+    return ((referenceWeek - 1 + weeksBetween) % 4 + 4) % 4 + 1;
+}
+
+const json* Field(const json& object, const char* key) {
+    const auto it = object.find(key);
+    return it == object.end() || it->is_null() ? nullptr : &*it;
+}
+
+std::string TextField(const json& object, const char* key) {
+    const json* value = Field(object, key);
+    if (!value) return {};
+    if (!value->is_string()) {
+        throw std::runtime_error(std::string("invalid API field: ") + key);
+    }
+    return value->get<std::string>();
+}
+
+const json* Collection(const json& object, const char* key, bool array) {
+    const json* value = Field(object, key);
+    if (value && !(array ? value->is_array() : value->is_object())) {
+        throw std::runtime_error(std::string("invalid API field: ") + key);
+    }
+    return value;
+}
+
+int FetchCurrentWeek() {
     try {
-        int week = std::stoi(text);
-        if (week >= 1 && week <= 4) return week;
-    } catch (...) {
-        try {
-            json j = json::parse(text);
-            if (j.is_number_integer()) {
-                int week = j.get<int>();
-                if (week >= 1 && week <= 4) return week;
-            }
-            if (j.contains("week") && j["week"].is_number_integer()) {
-                int week = j["week"].get<int>();
-                if (week >= 1 && week <= 4) return week;
-            }
-        } catch (...) {
-            return -1;
+        const HttpResponse response = HttpGet("/api/v1/schedule/current-week", 3000);
+        if (response.status != 200) return 0;
+
+        const json parsed = json::parse(response.body, nullptr, false);
+        const json* value = parsed.is_object() ? Field(parsed, "week") : &parsed;
+        if (value && value->is_number_integer() && *value >= 1 && *value <= 4) {
+            return value->get<int>();
         }
+    } catch (const std::runtime_error&) {
+        // При недоступности эндпоинта используется календарный расчёт.
     }
-    return -1;
+    return 0;
 }
 
-std::string JoinStrings(const std::vector<std::string>& items, const std::string& sep) {
-    std::string out;
-    for (size_t i = 0; i < items.size(); ++i) {
-        if (i) out += sep;
-        out += items[i];
+std::optional<int> DateField(const json& object, const char* key) {
+    const std::string text = TextField(object, key);
+    if (text.empty()) return std::nullopt;
+
+    const std::string_view view = text;
+    auto date = ParseIsoDate(view);
+    if (!date && view.size() == 10 && view[2] == '.' && view[5] == '.') {
+        date = MakeDate(view.substr(6, 4), view.substr(3, 2), view.substr(0, 2));
     }
-    return out;
+    if (!date) throw std::runtime_error(std::string("invalid API date: ") + key);
+    return DayNumber(*date);
 }
 
-std::string TeacherFullName(const json& employee) {
-    std::string last = employee.value("lastName", "");
-    std::string first = employee.value("firstName", "");
-    std::string middle = employee.value("middleName", "");
-    std::string result = last;
-    if (!first.empty()) {
-        result += " " + first.substr(0, 1) + ".";
-        if (!middle.empty()) result += middle.substr(0, 1) + ".";
+bool InRange(int day, std::optional<int> start, std::optional<int> end) {
+    return (!start || day >= *start) && (!end || day <= *end);
+}
+
+bool MatchesWeek(const json& lesson, int week) {
+    const json* weeks = Collection(lesson, "weekNumber", true);
+    return !weeks || weeks->empty() ||
+           std::any_of(weeks->begin(), weeks->end(), [week](const json& value) {
+               return value.is_number_integer() && value == week;
+           });
+}
+
+std::string Initial(const std::string& name) {
+    if (name.empty()) return {};
+    std::size_t length = 1;
+    while (length < name.size() &&
+           (static_cast<unsigned char>(name[length]) & 0xC0) == 0x80) {
+        ++length;
+    }
+    return name.substr(0, length) + ".";
+}
+
+std::string TeacherName(const json& employee) {
+    std::string result = TextField(employee, "lastName");
+    std::string initials = Initial(TextField(employee, "firstName")) +
+                           Initial(TextField(employee, "middleName"));
+    if (!result.empty() && !initials.empty()) result += ' ';
+    return result + initials;
+}
+
+std::string JoinList(const json& lesson, const char* key, bool teachers) {
+    const json* items = Field(lesson, key);
+    if (!items || !items->is_array()) return {};
+
+    std::string result;
+    for (const auto& item : *items) {
+        if (!teachers && !item.is_string()) continue;
+        const std::string text = teachers ? TeacherName(item) : item.get<std::string>();
+        if (text.empty()) continue;
+        if (!result.empty()) result += ',';
+        result += text;
     }
     return result;
 }
 
-// Находит массив занятий на нужный день внутри JSON-ответа. Поддерживает
-// два варианта структуры: {"schedules": {"День": [...]}} и плоский
-// {"День": [...]} на верхнем уровне — на случай расхождений в версии API.
-const json* FindDayLessons(const json& root, const std::string& dayName) {
-    if (root.contains("schedules") && root["schedules"].is_object()) {
-        const json& schedules = root["schedules"];
-        if (schedules.contains(dayName) && schedules[dayName].is_array()) {
-            return &schedules[dayName];
+using Row = std::array<std::string, 7>;
+
+Row MakeRow(const json& lesson) {
+    auto subject = TextField(lesson, "subjectFullName");
+    if (subject.empty()) subject = TextField(lesson, "subject");
+    int subgroup = 0;
+    if (const json* value = Field(lesson, "numSubgroup")) {
+        if (!value->is_number_integer() || (*value != 0 && *value != 1 && *value != 2)) {
+            throw std::runtime_error("invalid API subgroup (expected 0, 1 or 2)");
         }
-        return nullptr;
+        subgroup = value->get<int>();
     }
-    if (root.contains(dayName) && root[dayName].is_array()) {
-        return &root[dayName];
+
+    Row fields = {TextField(lesson, "startLessonTime"), TextField(lesson, "endLessonTime"),
+                  subject, TextField(lesson, "lessonTypeAbbrev"),
+                  JoinList(lesson, "auditories", false), std::to_string(subgroup),
+                  JoinList(lesson, "employees", true)};
+
+    for (auto& field : fields) {
+        for (char& c : field) {
+            if (static_cast<unsigned char>(c) < ' ') c = ' ';
+        }
     }
-    return nullptr;
+    return fields;
+}
+
+void CollectWeeklyRows(std::vector<Row>& rows, const json* schedules, int day, int week,
+                       bool allowRecurring, bool requireStartDate) {
+    if (!schedules) return;
+
+    for (std::size_t weekday = 0; weekday < kRussianDays.size(); ++weekday) {
+        const json* lessons = Collection(*schedules, kRussianDays[weekday], true);
+        if (!lessons) continue;
+
+        for (const auto& lesson : *lessons) {
+            if (!lesson.is_object()) throw std::runtime_error("invalid lesson in API response");
+            const auto exactDay = DateField(lesson, "dateLesson");
+            if (exactDay) {
+                if (*exactDay == day) rows.push_back(MakeRow(lesson));
+                continue;
+            }
+
+            if (!allowRecurring || weekday != static_cast<std::size_t>(Weekday(day))) continue;
+            const auto start = DateField(lesson, "startLessonDate");
+            const auto end = DateField(lesson, "endLessonDate");
+            if (requireStartDate && !start) continue;
+            if (InRange(day, start, end) && MatchesWeek(lesson, week)) {
+                rows.push_back(MakeRow(lesson));
+            }
+        }
+    }
+}
+
+std::vector<Row> SelectRows(const json& root, Date date, int week) {
+    if (!root.is_object()) throw std::runtime_error("invalid schedule response");
+    const bool legacy = std::any_of(kRussianDays.begin(), kRussianDays.end(),
+                                    [&](const char* day) { return root.contains(day); });
+    if (!legacy && !root.contains("schedules") && !root.contains("nextSchedules") &&
+        !root.contains("exams")) {
+        throw std::runtime_error("schedule fields are missing in API response");
+    }
+
+    const int day = DayNumber(date);
+    const auto termStart = DateField(root, "startDate");
+    const auto termEnd = DateField(root, "endDate");
+    const json* schedules = legacy && !root.contains("schedules")
+        ? &root
+        : Collection(root, "schedules", false);
+    const bool hasCurrentLessons = schedules &&
+        std::any_of(schedules->begin(), schedules->end(), [](const json& lessons) {
+            return lessons.is_array() && !lessons.empty();
+        });
+
+    std::vector<Row> rows;
+    CollectWeeklyRows(rows, schedules, day, week, InRange(day, termStart, termEnd), false);
+    CollectWeeklyRows(rows, Collection(root, "nextSchedules", false), day, week,
+                      termEnd ? day > *termEnd : !hasCurrentLessons, true);
+
+    if (const json* exams = Collection(root, "exams", true)) {
+        for (const auto& exam : *exams) {
+            if (!exam.is_object()) throw std::runtime_error("invalid exam in API response");
+            const auto exactDay = DateField(exam, "dateLesson");
+            if (exactDay && *exactDay == day) rows.push_back(MakeRow(exam));
+        }
+    }
+
+    std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+        return a.front() < b.front();
+    });
+    return rows;
+}
+
+void PrintRows(const std::vector<Row>& rows) {
+    if (rows.empty()) return;
+
+#ifdef _WIN32
+    DWORD consoleMode = 0;
+    const UINT previousCodePage =
+        GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &consoleMode) ? GetConsoleOutputCP() : 0;
+    const bool restoreCodePage =
+        previousCodePage != 0 && previousCodePage != CP_UTF8 && SetConsoleOutputCP(CP_UTF8);
+#endif
+
+    for (const auto& row : rows) {
+        std::cout << row.front();
+        for (std::size_t i = 1; i < row.size(); ++i) std::cout << '\t' << row[i];
+        std::cout << '\n';
+    }
+
+#ifdef _WIN32
+    if (restoreCodePage) {
+        std::cout.flush();
+        SetConsoleOutputCP(previousCodePage);
+    }
+#endif
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2 || std::string(argv[1]).empty()) {
-        std::cerr << "ERROR: group number not provided (usage: schedule_engine <group>)" << std::endl;
-        return 1;
-    }
-    const std::string group = argv[1];
-
-    TodayInfo today = GetToday();
-
-    int currentWeek = FetchCurrentWeekFromApi();
-    if (currentWeek == -1) {
-        currentWeek = ComputeFallbackWeek();
-    }
-
-    std::wstring path = L"/api/v1/schedule?studentGroup=" + ToWide(group);
-    HttpResponse resp = HttpGet(L"iis.bsuir.by", path, 8000);
-
-    if (!resp.ok) {
-        std::cerr << "ERROR: HTTP request to iis.bsuir.by failed (network/WinHTTP error)" << std::endl;
-        return 1;
-    }
-    if (resp.status != 200) {
-        std::cerr << "ERROR: API returned status " << resp.status
-                  << " for group " << group << std::endl;
-        return 1;
-    }
-
-    json root;
     try {
-        root = json::parse(resp.body);
-    } catch (const std::exception& e) {
-        std::cerr << "ERROR: failed to parse JSON response: " << e.what() << std::endl;
+        if (argc != 3) {
+            throw std::runtime_error("usage: schedule_engine <group> <YYYY-MM-DD>");
+        }
+        const std::string group = argv[1];
+        if (group.size() != 6 || !std::all_of(group.begin(), group.end(), IsDigit)) {
+            throw std::runtime_error("group number must contain six digits");
+        }
+
+        const auto requestedDate = ParseIsoDate(argv[2]);
+        if (!requestedDate) {
+            throw std::runtime_error("invalid date (expected YYYY-MM-DD)");
+        }
+
+        const Date today = TodayInMinsk();
+        const Date date = *requestedDate;
+
+        const HttpResponse response = HttpGet("/api/v1/schedule?studentGroup=" + group, 8000);
+        if (response.status == 404) return 2;
+        if (response.status != 200) {
+            throw std::runtime_error("IIS returned HTTP " + std::to_string(response.status) +
+                                     " for group " + group);
+        }
+        const json schedule = json::parse(response.body);
+        const int week = AcademicYear(date) == AcademicYear(today) ? FetchCurrentWeek() : 0;
+        PrintRows(SelectRows(schedule, date, StudyWeek(date, today, week)));
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "ERROR: " << error.what() << '\n';
         return 1;
     }
-
-    const json* lessonsToday = FindDayLessons(root, today.dayName);
-    if (lessonsToday == nullptr) {
-        std::cout << "NO_LESSONS" << std::endl;
-        return 0;
-    }
-
-    bool printedAny = false;
-    for (const auto& lesson : *lessonsToday) {
-        if (lesson.contains("weekNumber") && lesson["weekNumber"].is_array()) {
-            bool matchesWeek = false;
-            for (const auto& w : lesson["weekNumber"]) {
-                if (w.is_number_integer() && w.get<int>() == currentWeek) {
-                    matchesWeek = true;
-                    break;
-                }
-            }
-            if (!matchesWeek) continue;
-        }
-
-        std::string startTime = lesson.value("startLessonTime", "");
-        std::string endTime = lesson.value("endLessonTime", "");
-        std::string subject = lesson.value("subjectFullName", lesson.value("subject", ""));
-        std::string lessonType = lesson.value("lessonTypeAbbrev", "");
-        std::string note = lesson.value("note", "");
-        int subgroup = lesson.value("numSubgroup", 0);
-
-        std::vector<std::string> auditories;
-        if (lesson.contains("auditories") && lesson["auditories"].is_array()) {
-            for (const auto& a : lesson["auditories"]) {
-                if (a.is_string()) auditories.push_back(a.get<std::string>());
-            }
-        }
-
-        std::vector<std::string> teachers;
-        if (lesson.contains("employees") && lesson["employees"].is_array()) {
-            for (const auto& emp : lesson["employees"]) {
-                std::string name = TeacherFullName(emp);
-                if (!name.empty()) teachers.push_back(name);
-            }
-        }
-
-        std::ostringstream line;
-        line << startTime << "|" << endTime << "|" << subject << "|" << lessonType << "|"
-             << JoinStrings(auditories, ",") << "|" << JoinStrings(teachers, ",") << "|"
-             << subgroup << "|" << note;
-
-        std::cout << line.str() << std::endl;
-        printedAny = true;
-    }
-
-    if (!printedAny) {
-        std::cout << "NO_LESSONS" << std::endl;
-    }
-
-    return 0;
 }
