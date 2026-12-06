@@ -1,5 +1,8 @@
 import asyncio
 import logging
+import os
+import sys
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -7,10 +10,18 @@ from aiogram.enums import ParseMode
 from aiogram.types import BotCommand
 
 from bot.config import load_config
-from bot.bsuir_api import BsuirApiScheduleProvider
-from bot.fakes import InMemoryChatRepository
 from bot.handlers import router
+from bot.schedule_provider import CppScheduleProvider
 from bot.scheduler import setup_scheduler
+from bot.storage import SqliteChatRepository
+
+# cpp_core лежит в корне репозитория, рядом с папкой bot_skeleton
+DEFAULT_BINARY = (
+    Path(__file__).resolve().parents[2]
+    / "cpp_core"
+    / "build"
+    / ("schedule_engine.exe" if sys.platform == "win32" else "schedule_engine")
+)
 
 
 async def main() -> None:
@@ -19,9 +30,9 @@ async def main() -> None:
 
     bot = Bot(config.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 
-    # TODO: заменить на реальные реализации Студента 3 (PostgreSQL и C++ через subprocess)
-    repo = InMemoryChatRepository()
-    schedule = BsuirApiScheduleProvider(config.tz)  # временно: Python напрямую к API
+    repo = SqliteChatRepository(os.getenv("DB_PATH", "bot.db"))
+    await repo.init()
+    schedule = CppScheduleProvider(os.getenv("SCHEDULE_BIN", str(DEFAULT_BINARY)), config.tz)
 
     # Всё, что передано в Dispatcher, aiogram подставит в хендлеры по имени аргумента
     dp = Dispatcher(repo=repo, schedule=schedule, config=config)
@@ -45,4 +56,7 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
