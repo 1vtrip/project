@@ -32,9 +32,10 @@ async def main() -> None:
 
     repo = SqliteChatRepository(os.getenv("DB_PATH", "bot.db"))
     await repo.init()
-    schedule = CppScheduleProvider(os.getenv("SCHEDULE_BIN", str(DEFAULT_BINARY)), config.tz)
+    schedule = CppScheduleProvider(
+        os.getenv("SCHEDULE_BIN", str(DEFAULT_BINARY)), config.tz, cache_hours=config.refresh_hours
+    )
 
-    # Всё, что передано в Dispatcher, aiogram подставит в хендлеры по имени аргумента
     dp = Dispatcher(repo=repo, schedule=schedule, config=config)
     dp.include_router(router)
 
@@ -48,7 +49,6 @@ async def main() -> None:
     scheduler = setup_scheduler(bot, repo, schedule, config)
     scheduler.start()
     try:
-        # resolve_used_update_types включает my_chat_member — без него не узнаем о добавлении в беседу
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         scheduler.shutdown()

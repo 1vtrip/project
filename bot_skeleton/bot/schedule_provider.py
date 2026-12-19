@@ -1,6 +1,8 @@
 """Провайдер расписания: запускает C++-программу и оформляет её вывод для Telegram."""
 import asyncio
 import subprocess
+import time
+from collections.abc import Iterable
 from datetime import date, timedelta
 from html import escape
 from zoneinfo import ZoneInfo
@@ -41,12 +43,40 @@ def _format_lesson(fields: list[str]) -> str:
 
 
 class CppScheduleProvider:
-    def __init__(self, binary_path: str, tz: ZoneInfo, timeout: float = 15) -> None:
+    def __init__(
+        self, binary_path: str, tz: ZoneInfo, timeout: float = 45, cache_hours: float = 3
+    ) -> None:
         self._binary = binary_path
         self._tz = tz  # дату всегда передаёт бот, часовой пояс здесь пока не нужен
         self._timeout = timeout
+        self._cache_ttl = cache_hours * 3600
+        self._cache: dict[tuple[str, date], tuple[float, list[list[str]]]] = {}
 
     async def _lessons(self, group: str, day: date) -> list[list[str]]:
+        cached = self._cache.get((group, day))
+        if cached and time.monotonic() - cached[0] < self._cache_ttl:
+            return cached[1]
+        try:
+            lessons = await self._run(group, day)
+        except ScheduleUnavailable:
+            if cached:
+                return cached[1]
+            raise
+        self._cache[(group, day)] = (time.monotonic(), lessons)
+        return lessons
+
+    async def refresh(self, groups: Iterable[str], start: date) -> None:
+        self._cache = {key: value for key, value in self._cache.items() if key[1] >= start}
+        days = [start + timedelta(days=i) for i in range(8)]
+        for group in groups:
+            results = await asyncio.gather(
+                *(self._run(group, d) for d in days), return_exceptions=True
+            )
+            for d, lessons in zip(days, results):
+                if isinstance(lessons, list):
+                    self._cache[(group, d)] = (time.monotonic(), lessons)
+
+    async def _run(self, group: str, day: date) -> list[list[str]]:
         """Запускает C++ для одной даты в отдельном потоке, чтобы не блокировать бота."""
         try:
             result = await asyncio.to_thread(

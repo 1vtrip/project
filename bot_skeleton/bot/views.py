@@ -1,4 +1,3 @@
-"""Что показать по команде или кнопке: сегодня, завтра или неделя."""
 from datetime import date, datetime, timedelta
 from enum import Enum
 from zoneinfo import ZoneInfo
@@ -28,7 +27,7 @@ BUTTONS = {View.TODAY: "Сегодня", View.TOMORROW: "Завтра", View.WEE
 def schedule_keyboard(current: View) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for view, title in BUTTONS.items():
-        mark = "• " if view == current else ""  # подсвечиваем открытую вкладку
+        mark = "• " if view == current else ""
         kb.button(text=f"{mark}{title}", callback_data=ScheduleCb(view=view))
     return kb.as_markup()
 
@@ -41,12 +40,11 @@ def _no_lessons(view: View, day: date) -> str:
 
 
 async def render(view: View, group: str, schedule: ScheduleProvider, tz: ZoneInfo) -> str:
-    """Готовый текст для выбранной вкладки, включая тексты ошибок."""
     today = datetime.now(tz).date()
     try:
         if view == View.WEEK:
             day = today
-            text = await schedule.week_message(group, today)  # 7 дней начиная с сегодня
+            text = await schedule.week_message(group, today)
         else:
             day = today if view == View.TODAY else today + timedelta(days=1)
             text = await schedule.day_message(group, day)

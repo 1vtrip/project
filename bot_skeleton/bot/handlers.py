@@ -33,10 +33,8 @@ HELP_TEXT = (
 
 
 async def is_admin(message: Message, bot: Bot) -> bool:
-    """В личке можно всё; в беседе — только админам, в том числе анонимным."""
     if message.chat.type == ChatType.PRIVATE:
         return True
-    # Анонимный админ пишет от имени самой беседы
     if message.sender_chat and message.sender_chat.id == message.chat.id:
         return True
     if message.from_user is None:
@@ -69,13 +67,12 @@ async def cmd_setgroup(
         return
 
     try:
-        # заодно проверяем, что группа существует
         await schedule.day_message(group, datetime.now(config.tz).date())
     except GroupNotFound:
         await message.answer(f"Группа <b>{group}</b> не найдена в расписании БГУИР.")
         return
     except ScheduleUnavailable:
-        pass  # проверить не можем — сохраняем, рассылка сама разберётся
+        pass
 
     await repo.set_group(message.chat.id, group)
     await message.answer(
@@ -104,23 +101,21 @@ async def on_schedule_button(
     schedule: ScheduleProvider,
     config: Config,
 ) -> None:
-    """Кнопки Сегодня/Завтра/Неделя: меняем текст того же сообщения, а не шлём новое."""
     message = callback.message
-    if not isinstance(message, Message):  # сообщение слишком старое, Telegram его не отдаёт
+    if not isinstance(message, Message):
         await callback.answer("Сообщение устарело, отправь /today", show_alert=True)
         return
     group = await repo.get_group(message.chat.id)
     if group is None:
         await callback.answer("Беседа не привязана к группе: /setgroup", show_alert=True)
         return
-    # Отвечаем сразу, чтобы у нажавшего не крутились часики, пока ждём API
     await callback.answer()
 
     text = await render(callback_data.view, group, schedule, config.tz)
     try:
         await message.edit_text(text, reply_markup=schedule_keyboard(callback_data.view))
     except TelegramBadRequest as e:
-        if "message is not modified" not in str(e):  # нажали ту же вкладку ещё раз
+        if "message is not modified" not in str(e):
             raise
 
 
@@ -146,7 +141,6 @@ async def on_bot_removed(event: ChatMemberUpdated, repo: ChatRepository) -> None
 
 @router.message(F.migrate_to_chat_id)
 async def on_migrate(message: Message, repo: ChatRepository) -> None:
-    """Группа стала супергруппой — у неё новый chat_id, переносим привязку."""
     group = await repo.get_group(message.chat.id)
     if group is not None:
         await repo.set_group(message.migrate_to_chat_id, group)
