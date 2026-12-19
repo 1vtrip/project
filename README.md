@@ -4,7 +4,7 @@
 ![Python](https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![aiogram](https://img.shields.io/badge/aiogram-229922?style=for-the-badge&logo=telegram&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-07405E?style=for-the-badge&logo=sqlite&logoColor=white)
-![Готовность](https://img.shields.io/badge/готовность-91%25-yellowgreen?style=for-the-badge)
+![Готовность](https://img.shields.io/badge/готовность-100%25-brightgreen?style=for-the-badge)
 
 Учебный проект: Telegram-бот для автоматической ежедневной рассылки расписания занятий студентам БГУИР.
 
@@ -38,8 +38,8 @@
 | 🤖 Telegram-бот и планировщик (Студент 1) | 5 из 5 — **100%** |
 | ⚙️ C++ Data Engine (Студент 2) | 8 из 8 — **100%** |
 | 🗄 База данных и интеграция (Студент 3) | 5 из 5 — **100%** |
-| 🔗 Сборка проекта целиком | 2 из 4 — **50%** |
-| **Итого** | **20 из 22 — 91%** |
+| 🔗 Сборка проекта целиком | 4 из 4 — **100%** |
+| **Итого** | **22 из 22 — 100%** |
 
 ### 🤖 Telegram-бот и планировщик
 - [x] Каркас бота на aiogram 3: `/start`, `/help`, `/setgroup`, `/today`, `/stop`
@@ -66,10 +66,10 @@
 - [x] Единый формат вывода C++ ↔ Python
 
 ### 🔗 Сборка проекта целиком
-- [ ] Все части слиты в `main`
+- [x] Все части слиты в `main`
 - [x] Автотесты C++ и Python (68 тестов на pytest)
 - [x] README соответствует коду
-- [ ] Бот проверен в настоящей беседе
+- [x] Бот проверен в настоящей беседе
 
 ---
 
