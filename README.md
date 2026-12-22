@@ -57,6 +57,7 @@
 - [x] Проверка на живом API БГУИР
 - [x] Расписание на любую дату
 - [x] Обработка пустых полей (`null`) в ответе API
+- [x] Хранилище подписок `chat_store`: SQLite через C API, подготовленные запросы
 
 ### 🗄 База данных и интеграция
 - [x] Хранилище бесед и групп на SQLite (`aiosqlite`)
@@ -76,7 +77,7 @@
 ## 🏗 Архитектура
 
 Проект разделен на два слоя:
-1. **Data Engine (C++):** программа `schedule_engine` выполняет запросы к официальному API БГУИР (`https://iis.bsuir.by/api/v1/schedule`), парсит JSON-ответ, высчитывает учебную неделю, фильтрует занятия на нужную дату и печатает их в stdout.
+1. **Data Engine (C++):** программа `schedule_engine` выполняет запросы к официальному API БГУИР (`https://iis.bsuir.by/api/v1/schedule`), парсит JSON-ответ, высчитывает учебную неделю, фильтрует занятия на нужную дату и печатает их в stdout. Вторая программа, `chat_store`, хранит подписки бесед в SQLite: создаёт таблицу, сохраняет, читает и удаляет привязки бесед к группам.
 2. **Bot & DB Layer (Python):** отвечает за интерфейс (команды и кнопки Telegram), асинхронную работу с базой данных SQLite (сохранение `chat_id` и номеров групп), кэш расписания и планирование рассылок с помощью `APScheduler`.
 
 Бот зависит только от интерфейсов из `bot_skeleton/bot/interfaces.py` (`ChatRepository`, `ScheduleProvider`). Их реализуют `SqliteChatRepository` (`storage.py`) и `CppScheduleProvider` (`schedule_provider.py`).
@@ -117,12 +118,13 @@
 * Настройка планировщика `APScheduler` для запуска рассылки с понедельника по субботу в заданное время.
 
 ### 2. Core Data Engine (Студент 2)
-**Стек:** C++ (C++17), `CMake`, `nlohmann/json`, libcurl / WinHTTP
+**Стек:** C++ (C++17), `CMake`, `nlohmann/json`, libcurl / WinHTTP, SQLite C API
 * Настройка системы сборки CMake для C++ проекта.
 * Выполнение HTTPS GET-запросов к API расписания БГУИР.
 * Десериализация и парсинг JSON-ответов.
 * Реализация алгоритма вычисления текущей учебной недели и фильтрации массива занятий по дню.
 * Форматирование отфильтрованных данных для передачи в Python-слой (через stdout).
+* **Хранилище подписок `chat_store`:** таблица SQLite `[chat_id : group_number]`, SQL-запросы (`CREATE TABLE`, `INSERT ... ON CONFLICT`, `SELECT`, `DELETE`) через подготовленные запросы SQLite C API, проверка аргументов и коды выхода для Python-слоя.
 
 ### 3. База Данных и Интеграция (Студент 3)
 **Стек:** Python, SQLite, `aiosqlite`, `subprocess`
@@ -150,7 +152,8 @@ bot_skeleton/              Telegram-бот (Python)
   requirements-dev.txt     зависимости для тестов
   .env.example
 cpp_core/                  C++ Data Engine
-  main.cpp
+  main.cpp                 schedule_engine: расписание из API БГУИР
+  chat_store.cpp           chat_store: подписки бесед в SQLite
   CMakeLists.txt
   NOTES.md                 описание движка
   third_party/nlohmann/    библиотека nlohmann/json
@@ -167,6 +170,7 @@ images/                    аватар бота
 * Компилятор C++ с поддержкой C++17
 * CMake 3.15+
 * libcurl: на macOS уже есть вместе с Xcode Command Line Tools, на Ubuntu и Debian — пакет `libcurl4-openssl-dev`. На Windows используется встроенный WinHTTP.
+* SQLite: на macOS уже есть в системе, на Ubuntu и Debian — пакет `libsqlite3-dev`, на Windows — через vcpkg (`vcpkg install sqlite3`).
 
 ### Шаги установки:
 1. Клонировать репозиторий:
