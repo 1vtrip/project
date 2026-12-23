@@ -19,7 +19,7 @@ as_app() {
 echo "==> Пакеты"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -y -q git cmake g++ make pkg-config libcurl4-openssl-dev \
+apt-get install -y -q git cmake g++ make pkg-config libcurl4-openssl-dev libsqlite3-dev \
     python3 python3-venv ca-certificates
 
 echo "==> Пользователь $APP_USER"

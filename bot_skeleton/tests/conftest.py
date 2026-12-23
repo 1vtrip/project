@@ -9,13 +9,17 @@ from dotenv import load_dotenv
 
 ENGINE_SOURCE = """#!{python}
 import json
+import os
 import sys
 import time
 from pathlib import Path
 
 base = Path(__file__).parent
-with open(base / "calls.log", "a", encoding="utf-8") as log:
-    log.write(" ".join(sys.argv[1:]) + "\\n")
+calls_dir = base / "calls"
+calls_dir.mkdir(exist_ok=True)
+(calls_dir / f"{{time.time_ns()}}-{{os.getpid()}}.log").write_text(
+    " ".join(sys.argv[1:]) + "\\n", encoding="utf-8"
+)
 config = json.loads((base / "config.json").read_text(encoding="utf-8"))
 group, day = sys.argv[1], sys.argv[2]
 time.sleep(config.get("sleep", 0))
@@ -31,10 +35,19 @@ sys.stdout.buffer.write(config.get("days", {{}}).get(day, "").encode("utf-8"))
 class FakeEngine:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
-        self.path = directory / "engine"
         self.config: dict = {}
-        self.path.write_text(ENGINE_SOURCE.format(python=sys.executable), encoding="utf-8")
-        self.path.chmod(self.path.stat().st_mode | stat.S_IXUSR)
+        source = ENGINE_SOURCE.format(python=sys.executable)
+        if os.name == "nt":
+            script = directory / "engine.py"
+            script.write_text(source, encoding="utf-8")
+            self.path = directory / "engine.cmd"
+            self.path.write_text(
+                f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8"
+            )
+        else:
+            self.path = directory / "engine"
+            self.path.write_text(source, encoding="utf-8")
+            self.path.chmod(self.path.stat().st_mode | stat.S_IXUSR)
         self.configure()
 
     def configure(self, **options) -> None:
@@ -44,8 +57,14 @@ class FakeEngine:
         )
 
     def calls(self) -> list[str]:
-        log = self.directory / "calls.log"
-        return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+        calls_dir = self.directory / "calls"
+        if not calls_dir.exists():
+            return []
+        return [
+            line
+            for path in sorted(calls_dir.glob("*.log"))
+            for line in path.read_text(encoding="utf-8").splitlines()
+        ]
 
 
 @pytest.fixture

@@ -13,7 +13,7 @@ from bot.config import load_config
 from bot.handlers import router
 from bot.schedule_provider import CppScheduleProvider
 from bot.scheduler import setup_scheduler
-from bot.storage import SqliteChatRepository
+from bot.storage import DEFAULT_STORE_BINARY, CppChatRepository
 
 # cpp_core лежит в корне репозитория, рядом с папкой bot_skeleton
 DEFAULT_BINARY = (
@@ -30,7 +30,9 @@ async def main() -> None:
 
     bot = Bot(config.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 
-    repo = SqliteChatRepository(os.getenv("DB_PATH", "bot.db"))
+    repo = CppChatRepository(
+        os.getenv("DB_PATH", "bot.db"), os.getenv("STORE_BIN", str(DEFAULT_STORE_BINARY))
+    )
     await repo.init()
     schedule = CppScheduleProvider(
         os.getenv("SCHEDULE_BIN", str(DEFAULT_BINARY)), config.tz, cache_hours=config.refresh_hours
