@@ -26,3 +26,16 @@ else()
     target_link_libraries(schedule_engine PRIVATE CURL::libcurl)
   endif()
 endif()
+
+# Хранилище подписок бота: SQLite через C API.
+find_package(SQLite3 REQUIRED)
+add_executable(chat_store chat_store.cpp)
+set_target_properties(chat_store PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED YES
+  CXX_EXTENSIONS NO
+)
+target_link_libraries(chat_store PRIVATE SQLite::SQLite3)
+if(MSVC)
+  target_compile_options(chat_store PRIVATE /utf-8)
+endif()
